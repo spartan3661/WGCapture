@@ -7,39 +7,65 @@
 #include <winrt/windows.graphics.capture.h>
 #include <winrt/windows.graphics.directx.direct3d11.h>
 
-#include "wgc_interop.h"
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 
-class WgcCapture {
+// Captures one window with Windows Graphics Capture.
+//
+// Frames arrive on a WinRT thread-pool thread (FrameArrived); the newest one is held
+// until a caller pulls it with Grab(). Create() must run on an MTA thread because it
+// blocks on a WinRT async call. Grab() may be called from any thread.
+class WgcCapture : public std::enable_shared_from_this<WgcCapture> {
 public:
-    WgcCapture() = default;
+    // Called by Grab() with the frame size; returns WGC_OK and a destination for
+    // width*height*4 bytes, or an error status that Grab() passes through.
+    using AllocFn = std::function<int(int width, int height, uint8_t** dst)>;
+
+    static int Create(HWND hwnd, bool captureCursor, bool showBorder,
+        std::shared_ptr<WgcCapture>& out);
+
     ~WgcCapture();
+    WgcCapture(const WgcCapture&) = delete;
+    WgcCapture& operator=(const WgcCapture&) = delete;
 
-    bool StartWinCap(ID3D11Device* d3dDevice, HWND hwnd,
-        bool captureCursor = false, bool borderless = true);
-    void Stop();
-
-    bool Active() const { return m_active; }
-
-    // Pull the next frame on same thread that called StartWinCap.
-    bool GrabNextFrame();
-
-    ID3D11Texture2D* LatestTexture() const { return m_latest.Get(); }
-    winrt::Windows::Graphics::SizeInt32 ContentSize() const { return m_lastSize; }
+    int Grab(int timeoutMs, bool requireNewFrame, const AllocFn& alloc);
 
 private:
-    // D3D11
+    WgcCapture() = default;
+
+    int Start(HWND hwnd, bool captureCursor, bool showBorder);
+    void OnFrameArrived(winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const& pool);
+    void OnItemClosed();
+    int CopyToStaging(winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame const& frame);
+    int ReadStaging(const AllocFn& alloc);
+
+    HWND m_hwnd{ nullptr };
+
+    // D3D11 (immediate context used only under m_grabMutex)
     Microsoft::WRL::ComPtr<ID3D11Device>        m_d3d;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_ctx;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D>     m_latest;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>     m_staging;  // last frame, CPU-readable
+    UINT m_stagingWidth{ 0 };
+    UINT m_stagingHeight{ 0 };
+    bool m_stagingDelivered{ false };
 
     // WinRT capture
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice m_winrtDevice{ nullptr };
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem          m_item{ nullptr };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool   m_framePool{ nullptr };
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession       m_session{ nullptr };
-    winrt::Windows::Graphics::SizeInt32                             m_lastSize{ 0, 0 };
+    winrt::Windows::Graphics::SizeInt32                             m_poolSize{ 0, 0 };  // frame-arrived thread only
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::FrameArrived_revoker m_frameArrived;
+    winrt::Windows::Graphics::Capture::GraphicsCaptureItem::Closed_revoker              m_itemClosed;
 
-    bool m_active{ false };
-    bool m_borderless{ true };
-    bool m_captureCursor{ false };
+    // Hand-off between the frame-arrived thread and Grab()
+    std::mutex m_frameMutex;
+    std::condition_variable m_frameCv;
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame m_pending{ nullptr };
+    bool m_closed{ false };
+
+    std::mutex m_grabMutex;
 };

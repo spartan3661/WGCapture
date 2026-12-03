@@ -5,3 +5,8 @@ venv/
 x64/
 /wgcapture.egg-info/
 wgcapture.egg-info/
+__pycache__/
+*.pyc
+/build/
+.pytest_cache/
+/dist/

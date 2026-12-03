@@ -52,6 +52,11 @@ jobs:
           # On tag builds, check_dist.py also requires the tag to equal "v" + package version.
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
 
+      # Fail before anything is published if the release has no changelog entry.
+      - name: Check CHANGELOG has release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python .github/scripts/release_notes.py "${{ github.ref_name }}"
+
       - name: Write SHA256SUMS
         shell: bash
         run: |
@@ -155,6 +160,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            CHANGELOG.md
+            .github/scripts
       - uses: actions/download-artifact@v4
         with:
           name: dist
@@ -163,9 +173,14 @@ jobs:
         with:
           name: checksums
           path: checksums
+      - name: Extract release notes from CHANGELOG
+        run: python3 .github/scripts/release_notes.py "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+      # The CHANGELOG section comes first; GitHub's generated notes (merged PRs,
+      # new contributors, full diff link) are appended after it.
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
           gh release create "$GITHUB_REF_NAME" dist/* checksums/SHA256SUMS
-          --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME"
+          --notes-file "$RUNNER_TEMP/notes.md" --generate-notes

@@ -25,19 +25,23 @@ for wheel in wheels:
         if "wgcapture/dlls/wgc_core.dll" not in names:
             errors.append(f"{wheel.name}: wgcapture/dlls/wgc_core.dll missing")
         else:
-            with tempfile.TemporaryDirectory() as tmp:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 path = zf.extract("wgcapture/dlls/wgc_core.dll", tmp)
                 dll = ctypes.CDLL(path)
-                version = dll.wgc_api_version()
-                for export in ("wgc_session_create", "wgc_session_grab_into", "wgc_capture_bgra"):
-                    if not hasattr(dll, export):
-                        errors.append(f"DLL missing export {export}")
-                print(f"{wheel.name}: wgc_core.dll API version {version}")
-                if version < 2:
-                    errors.append(f"DLL API version {version} < 2")
-                # Release the DLL so the temp dir can be removed on Windows.
-                ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
-                ctypes.windll.kernel32.FreeLibrary(dll._handle)
+                try:
+                    for export in ("wgc_api_version", "wgc_session_create",
+                                   "wgc_session_grab_into", "wgc_capture_bgra"):
+                        if not hasattr(dll, export):
+                            errors.append(f"{wheel.name}: DLL missing export {export}")
+                    if hasattr(dll, "wgc_api_version"):
+                        version = dll.wgc_api_version()
+                        print(f"{wheel.name}: wgc_core.dll API version {version}")
+                        if version < 2:
+                            errors.append(f"{wheel.name}: DLL API version {version} < 2")
+                finally:
+                    # Release the DLL so the temp dir can be removed on Windows.
+                    ctypes.windll.kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
+                    ctypes.windll.kernel32.FreeLibrary(dll._handle)
         stray = [n for n in names if n.startswith("tests/") or n.endswith(".pyc")]
         if stray:
             errors.append(f"{wheel.name}: unexpected files {stray}")

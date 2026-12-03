@@ -22,6 +22,10 @@ namespace {
 
 constexpr auto kPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 constexpr int32_t kBufferCount = 2;
+// How long a cropped frame may stand before Grab() restarts the session to get a full one.
+constexpr auto kFullFrameWait = std::chrono::milliseconds(100);
+// How long Grab() then waits for the restarted session's first frame.
+constexpr int kRestartFrameWaitMs = 1000;
 
 bool SameSize(SizeInt32 a, SizeInt32 b) {
     return a.Width == b.Width && a.Height == b.Height;
@@ -87,7 +91,6 @@ int WgcCapture::Start(HWND hwnd, bool captureCursor, bool showBorder) {
         return WGC_ERR_INVALID_WINDOW;
     }
     m_item = item;
-    m_poolSize = m_item.Size();
 
     if (!showBorder) {
         // Needed for IsBorderRequired(false); absent before Windows 10 build 20348.
@@ -97,32 +100,65 @@ int WgcCapture::Start(HWND hwnd, bool captureCursor, bool showBorder) {
         catch (...) {}
     }
 
-    m_framePool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
-        m_winrtDevice, kPixelFormat, kBufferCount, m_poolSize);
-
     // Handlers hold a weak reference so an in-flight callback can't outlive the object.
     std::weak_ptr<WgcCapture> weak = weak_from_this();
-    m_frameArrived = m_framePool.FrameArrived(winrt::auto_revoke,
-        [weak](wgc::Direct3D11CaptureFramePool const& pool, winrt::Windows::Foundation::IInspectable const&) {
-            if (auto self = weak.lock()) {
-                try { self->OnFrameArrived(pool); }
-                catch (...) {}
-            }
-        });
     m_itemClosed = m_item.Closed(winrt::auto_revoke,
         [weak](wgc::GraphicsCaptureItem const&, winrt::Windows::Foundation::IInspectable const&) {
             if (auto self = weak.lock()) self->OnItemClosed();
         });
 
+    m_captureCursor = captureCursor;
+    m_showBorder = showBorder;
+    {
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        CreatePool();
+    }
+    StartSession();
+    return WGC_OK;
+}
+
+// Caller holds m_poolMutex. Replaces m_framePool with a new pool sized to the window;
+// callbacks still running for an earlier pool see a stale generation and do nothing.
+void WgcCapture::CreatePool() {
+    m_poolSize = m_item.Size();
+    m_framePool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+        m_winrtDevice, kPixelFormat, kBufferCount, m_poolSize);
+    const uint64_t generation = ++m_poolGeneration;
+    std::weak_ptr<WgcCapture> weak = weak_from_this();
+    m_frameArrived = m_framePool.FrameArrived(winrt::auto_revoke,
+        [weak, generation](wgc::Direct3D11CaptureFramePool const& pool,
+            winrt::Windows::Foundation::IInspectable const&) {
+            if (auto self = weak.lock()) {
+                try { self->OnFrameArrived(pool, generation); }
+                catch (...) {}
+            }
+        });
+}
+
+// Grab thread only. A fresh pool and session; the new session's first frame is full size.
+void WgcCapture::RestartCapture() {
+    wgc::Direct3D11CaptureFramePool oldPool{ nullptr };
+    {
+        std::lock_guard<std::mutex> lock(m_poolMutex);
+        oldPool = m_framePool;
+        CreatePool();
+    }
+    // Close outside m_poolMutex: closing can wait for a callback that takes it.
+    try { m_session.Close(); }
+    catch (...) {}
+    try { oldPool.Close(); }
+    catch (...) {}
+    StartSession();
+}
+
+void WgcCapture::StartSession() {
     m_session = m_framePool.CreateCaptureSession(m_item);
     // Each property is missing on older Windows builds.
-    try { m_session.IsBorderRequired(showBorder); }
+    try { m_session.IsBorderRequired(m_showBorder); }
     catch (...) {}
-    try { m_session.IsCursorCaptureEnabled(captureCursor); }
+    try { m_session.IsCursorCaptureEnabled(m_captureCursor); }
     catch (...) {}
-
-    m_session.StartCapture();
-    return WGC_OK;
+    m_session.StartCapture();  // a new session always delivers a first frame
 }
 
 WgcCapture::~WgcCapture() {
@@ -136,15 +172,21 @@ WgcCapture::~WgcCapture() {
     catch (...) {}
 }
 
-void WgcCapture::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool) {
+void WgcCapture::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool, uint64_t generation) {
+    std::lock_guard<std::mutex> poolLock(m_poolMutex);
+    if (generation != m_poolGeneration) return;  // pool replaced by RestartCapture()
     auto frame = pool.TryGetNextFrame();
     if (!frame) return;
     const SizeInt32 size = frame.ContentSize();
+    // The window grew past the pool's buffers, so this frame holds only part of it.
+    const bool cropped = size.Width > m_poolSize.Width || size.Height > m_poolSize.Height;
 
     wgc::Direct3D11CaptureFrame stale{ nullptr };
     {
         std::lock_guard<std::mutex> lock(m_frameMutex);
         stale = std::exchange(m_pending, frame);
+        if (cropped && !m_awaitingFullFrame) m_awaitingSince = std::chrono::steady_clock::now();
+        m_awaitingFullFrame = cropped;
     }
     m_frameCv.notify_all();
     if (stale) stale.Close();  // return its buffer to the pool
@@ -152,9 +194,10 @@ void WgcCapture::OnFrameArrived(wgc::Direct3D11CaptureFramePool const& pool) {
     if (!SameSize(size, m_poolSize) && size.Width > 0 && size.Height > 0) {
         m_poolSize = size;
         pool.Recreate(m_winrtDevice, kPixelFormat, kBufferCount, size);
-        // The frame just stored was cropped to the old pool size, and a window whose
+        // The frame just stored may be cropped to the old pool size, and a window whose
         // content isn't changing won't produce another one. Ask it to repaint so a
-        // full-size frame follows. (No RDW_UPDATENOW: never block on a hung window.)
+        // full-size frame follows; if none does, Grab() restarts the session.
+        // (No RDW_UPDATENOW: never block on a hung window.)
         ::RedrawWindow(m_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
     }
 }
@@ -170,17 +213,47 @@ void WgcCapture::OnItemClosed() {
 int WgcCapture::Grab(int timeoutMs, bool requireNewFrame, const AllocFn& alloc) {
     std::lock_guard<std::mutex> grabLock(m_grabMutex);
 
+    // After a resize the newest frame can be cropped to the old size, and a window that
+    // doesn't repaint sends no full-size frame to replace it. Restarting the capture
+    // makes Windows send one. (Not under m_frameMutex: closing the session can wait for
+    // a frame-arrived callback, which takes that lock.)
+    bool restarted = false;
+    {
+        std::lock_guard<std::mutex> lock(m_frameMutex);
+        if (m_awaitingFullFrame && !m_pending && !m_closed &&
+            std::chrono::steady_clock::now() - m_awaitingSince >= kFullFrameWait) {
+            m_awaitingFullFrame = false;
+            restarted = true;
+        }
+    }
+    if (restarted) {
+        try { RestartCapture(); }
+        catch (...) {
+            restarted = false;  // keep returning the cropped frame rather than failing
+        }
+    }
+
     wgc::Direct3D11CaptureFrame frame{ nullptr };
     {
         std::unique_lock<std::mutex> lock(m_frameMutex);
+        // After a restart, wait for its first frame rather than return the cropped one.
         auto ready = [&] {
             return m_closed || m_pending ||
-                (m_staging && !(requireNewFrame && m_stagingDelivered));
+                (m_staging && !restarted && !(requireNewFrame && m_stagingDelivered));
+        };
+        auto fallback = [&] {  // timed out after a restart: the cropped frame beats an error
+            return restarted && m_staging && !(requireNewFrame && m_stagingDelivered);
         };
 
         if (!ready()) {
             // A minimized window produces no frames; fail fast rather than time out.
             if (::IsIconic(m_hwnd)) return WGC_ERR_MINIMIZED;
+
+            // With a cropped frame to fall back on, don't wait long (or forever) for the
+            // restarted session's first frame.
+            if (fallback() && (timeoutMs < 0 || timeoutMs > kRestartFrameWaitMs)) {
+                timeoutMs = kRestartFrameWaitMs;
+            }
 
             bool got;
             if (timeoutMs < 0) {
@@ -190,7 +263,7 @@ int WgcCapture::Grab(int timeoutMs, bool requireNewFrame, const AllocFn& alloc) 
             else {
                 got = m_frameCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), ready);
             }
-            if (!got) {
+            if (!got && !fallback()) {
                 if (!::IsWindow(m_hwnd)) return WGC_ERR_WINDOW_CLOSED;
                 return ::IsIconic(m_hwnd) ? WGC_ERR_MINIMIZED : WGC_ERR_TIMEOUT;
             }

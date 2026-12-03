@@ -7,6 +7,7 @@
 #include <winrt/windows.graphics.capture.h>
 #include <winrt/windows.graphics.directx.direct3d11.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -37,12 +38,18 @@ private:
     WgcCapture() = default;
 
     int Start(HWND hwnd, bool captureCursor, bool showBorder);
-    void OnFrameArrived(winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const& pool);
+    void CreatePool();
+    void StartSession();
+    void RestartCapture();
+    void OnFrameArrived(winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const& pool,
+        uint64_t generation);
     void OnItemClosed();
     int CopyToStaging(winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame const& frame);
     int ReadStaging(const AllocFn& alloc);
 
     HWND m_hwnd{ nullptr };
+    bool m_captureCursor{ false };
+    bool m_showBorder{ true };
 
     // D3D11 (immediate context used only under m_grabMutex)
     Microsoft::WRL::ComPtr<ID3D11Device>        m_d3d;
@@ -55,9 +62,13 @@ private:
     // WinRT capture
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice m_winrtDevice{ nullptr };
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem          m_item{ nullptr };
+    winrt::Windows::Graphics::Capture::GraphicsCaptureSession       m_session{ nullptr };  // grab thread
+    // The pool, its size and its handler are replaced together under m_poolMutex
+    // (RestartCapture); the frame-arrived callback runs under it too.
+    std::mutex m_poolMutex;
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool   m_framePool{ nullptr };
-    winrt::Windows::Graphics::Capture::GraphicsCaptureSession       m_session{ nullptr };
-    winrt::Windows::Graphics::SizeInt32                             m_poolSize{ 0, 0 };  // frame-arrived thread only
+    winrt::Windows::Graphics::SizeInt32                             m_poolSize{ 0, 0 };
+    uint64_t m_poolGeneration{ 0 };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::FrameArrived_revoker m_frameArrived;
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem::Closed_revoker              m_itemClosed;
 
@@ -66,6 +77,9 @@ private:
     std::condition_variable m_frameCv;
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame m_pending{ nullptr };
     bool m_closed{ false };
+    // The newest frame was cropped by a resize and no full-size frame has followed yet.
+    bool m_awaitingFullFrame{ false };
+    std::chrono::steady_clock::time_point m_awaitingSince{};
 
     std::mutex m_grabMutex;
 };

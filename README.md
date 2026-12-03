@@ -110,6 +110,18 @@ pytest
 
 The tests open a small tkinter window and need an interactive desktop session.
 
+## Releasing
+
+CI (`.github/workflows/ci.yml`) builds the DLL from source on every push and PR, packages
+it into the wheel, and tests that wheel on Python 3.9–3.13. To release:
+
+1. Bump `__version__` in `wgcapture/__init__.py` and merge to `main`.
+2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+
+The tag build publishes to PyPI and creates a GitHub release with the wheel, sdist and
+`SHA256SUMS`. To try a build on TestPyPI first, run the workflow manually
+(Actions → CI → Run workflow) with "Publish this build to TestPyPI" ticked.
+
 ---
 
 ## Contributing

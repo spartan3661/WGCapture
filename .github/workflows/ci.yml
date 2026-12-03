@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      testpypi:
+        description: "Publish this build to TestPyPI"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build DLL and distributions
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build wgc_core.dll (Release x64)
+        run: msbuild cpp_backend/wgc_core/wgc_core.vcxproj /p:Configuration=Release /p:Platform=x64 /m /nologo /v:minimal
+
+      - name: Bundle freshly built DLL
+        shell: pwsh
+        run: Copy-Item cpp_backend/wgc_core/x64/Release/wgc_core.dll wgcapture/dlls/wgc_core.dll -Force
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+
+      - name: Check distributions
+        run: |
+          python -m twine check --strict dist/*
+          python .github/scripts/check_dist.py dist
+        env:
+          # On tag builds, check_dist.py also requires the tag to equal "v" + package version.
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+
+      - name: Write SHA256SUMS
+        shell: bash
+        run: |
+          mkdir checksums
+          (cd dist && sha256sum *) > checksums/SHA256SUMS
+          cat checksums/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: checksums/SHA256SUMS
+
+  test:
+    name: Test wheel (Python ${{ matrix.python }})
+    needs: build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Install wheel
+        shell: bash
+        run: python -m pip install dist/*.whl pytest
+
+      # Run from outside the checkout so the installed wheel is imported, not ./wgcapture.
+      - name: Smoke test
+        working-directory: ${{ runner.temp }}
+        run: >-
+          python -c "import wgcapture as w, wgcapture.core as c;
+          print('module', w.__file__);
+          assert 'site-packages' in w.__file__;
+          print('api', c._get_dll().wgc_api_version(), 'supported', w.is_supported());
+          print('windows', len(w.list_windows()))"
+
+      # The tests open a real window and capture it. Hosted runners have a desktop
+      # session, but whether Windows Graphics Capture works there isn't guaranteed;
+      # the suite skips itself if WGC reports unsupported.
+      - name: Integration tests
+        working-directory: ${{ runner.temp }}
+        run: pytest "${{ github.workspace }}/tests" -v -p no:cacheprovider
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    if: github.event_name == 'workflow_dispatch' && inputs.testpypi
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/wgcapture
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/wgcapture
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    name: Create GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: checksums
+          path: checksums
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/* checksums/SHA256SUMS
+          --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
